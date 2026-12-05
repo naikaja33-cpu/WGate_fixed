@@ -1516,6 +1516,30 @@ const loginIpLimit = rateLimit({
   message: 'Too many sign-in attempts. Please wait a few minutes and try again.',
 });
 const loginFailures = createLimiter({ windowMs: 15 * MINUTE, max: 8 });
+// Same account from ANY address: 30 wrong passwords in 24 hours locks sign-in for that account until the window ends.
+// This stops an attacker who keeps changing IP addresses. The real owner can still use "Forgot password".
+const accountFailures = createLimiter({ windowMs: 24 * HOUR, max: 30 });
+// Super admin is the most valuable target, so it is stricter: 5 wrong passwords per address in 15 minutes.
+const superFailures = createLimiter({ windowMs: 15 * MINUTE, max: 5 });
+// Tells the super admin about a burst of failed sign-ins, at most once per hour for each account.
+const alertedAt = new Map();
+function alertFailedLogins(label, email, count) {
+  console.warn(`[wgate-api] ${count} failed sign-ins on a ${label} account`);
+  const key = `${label}|${email}`;
+  if (Date.now() - (alertedAt.get(key) || 0) < HOUR) return;
+  if (alertedAt.size > 1000) alertedAt.clear();
+  alertedAt.set(key, Date.now());
+  superadminRecipients().then((recipients) => {
+    if (!recipients.length) return;
+    const mail = buildInfoEmail({
+      subject: `Security alert: repeated failed sign-ins (${label})`,
+      title: 'Repeated failed sign-ins',
+      intro: 'Someone has tried wrong passwords many times on one account. Sign-in for it is limited until the time window ends. If this is not the owner, no action is needed; if it keeps happening, consider disabling the account.',
+      rows: [['Account', email], ['Type', label], ['Failed attempts', String(count)], ['Time (IST)', new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })]],
+    });
+    for (const to of recipients) sendEmail({ to, ...mail }).catch(() => {});
+  }).catch(() => {});
+}
 const signupLimit = rateLimit({
   windowMs: HOUR, max: 5, keyFn: (req) => `signup:${clientIp(req)}`,
   message: 'Too many sign-up attempts. Please try again later.',
@@ -1783,12 +1807,23 @@ app.post('/api/auth/login', loginIpLimit, wrap(async (req, res) => {
   // Repeated wrong passwords for the same account from the same address are
   // locked out for the rest of the window; a correct login clears the count.
   const failKey = `${clientIp(req)}|${requestedSocietyId || 'superadmin'}|${email}`;
-  const lockedFor = loginFailures.blockedFor(failKey);
+  const accKey = `${requestedSocietyId || 'superadmin'}|${email}`;
+  const lockedFor = Math.max(
+    loginFailures.blockedFor(failKey),
+    accountFailures.blockedFor(accKey),
+    requestedSocietyId ? 0 : superFailures.blockedFor(failKey),
+  );
   if (lockedFor) {
     return sendTooMany(res, lockedFor, 'Too many failed sign-in attempts. Please wait a few minutes and try again.');
   }
   const badCredentials = () => {
     loginFailures.hit(failKey);
+    const acc = accountFailures.hit(accKey);
+    if (acc.count === 20) alertFailedLogins(requestedSocietyId ? 'society user' : 'SUPER ADMIN', email, acc.count);
+    if (!requestedSocietyId) {
+      const sup = superFailures.hit(failKey);
+      if (sup.count === superFailures.max) alertFailedLogins('SUPER ADMIN', email, sup.count);
+    }
     return res.status(401).json({ message: 'Invalid email or password' });
   };
   if (!requestedSocietyId) {
@@ -1797,6 +1832,8 @@ app.post('/api/auth/login', loginIpLimit, wrap(async (req, res) => {
     const sa = rows[0];
     if (!sa || sa.disabled || !verifyPassword(password, sa.password_hash)) return badCredentials();
     loginFailures.reset(failKey);
+    superFailures.reset(failKey);
+    accountFailures.reset(accKey);
     await pruneSessions();
     const token = await createSession(sa.id, null);
     return res.json({ token, user: publicUser(superadminRowToUser(sa)) });
@@ -1809,6 +1846,7 @@ app.post('/api/auth/login', loginIpLimit, wrap(async (req, res) => {
   const user = await findUserByEmail(schemaName, email);
   if (!user || user.disabled || !verifyPassword(password, user.password_hash)) return badCredentials();
   loginFailures.reset(failKey);
+  accountFailures.reset(accKey);
   if (await familyAccountBlocked(schemaName, user)) {
     return res.status(403).json({ message: 'This family account is no longer active. Please contact your society admin.' });
   }
